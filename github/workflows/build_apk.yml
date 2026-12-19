@@ -1,0 +1,305 @@
+name: Build Abu Ali Attendance APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Android scaffold if missing
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --no-pub --platforms=android --org com.abuali --project-name abu_ali_attendance /tmp/scaffold
+            cp -r /tmp/scaffold/android ./android
+            chmod +x android/gradlew
+            rm -rf /tmp/scaffold
+          fi
+
+      - name: Configure Manifest permissions, label, and native GPS/DeviceID bridge
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          import re
+          import textwrap
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.exists():
+              raise FileNotFoundError("AndroidManifest.xml not found")
+
+          text = manifest.read_text(encoding="utf-8")
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+          ]
+          for p in perms:
+              if p not in text:
+                  tag = f'<uses-permission android:name="{p}"/>'
+                  text = re.sub(r'(<manifest[^>]*>)', r'\1\n    ' + tag, text, count=1)
+
+          text = re.sub(r'android:label="[^"]*"', 'android:label="حضور أبو علي"', text, count=1)
+          manifest.write_text(text, encoding="utf-8")
+
+          kt_files = list(Path("android/app/src/main/kotlin").rglob("MainActivity.kt"))
+          if not kt_files:
+              raise FileNotFoundError("MainActivity.kt not found")
+
+          kt_path = kt_files[0]
+          old_kt = kt_path.read_text(encoding="utf-8")
+          pkg_match = re.search(r'^package\s+([\w.]+)', old_kt, re.MULTILINE)
+          pkg_name = pkg_match.group(1) if pkg_match else "com.abuali.abu_ali_attendance"
+
+          new_kt = f"package {pkg_name}\n" + r"""
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.location.Location
+          import android.location.LocationListener
+          import android.location.LocationManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val channelName = "com.abuali.attendance/device"
+              private val reqLocationCode = 4001
+              private var pendingLocationResult: MethodChannel.Result? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "getDeviceId" -> {
+                                  val id = Settings.Secure.getString(
+                                      contentResolver,
+                                      Settings.Secure.ANDROID_ID
+                                  ) ?: ""
+                                  result.success(id)
+                              }
+                              "getLocation" -> {
+                                  if (pendingLocationResult != null) {
+                                      result.success(mapOf("ok" to false, "error" to "busy"))
+                                  } else if (hasLocationPermission()) {
+                                      fetchLocation(result)
+                                  } else {
+                                      pendingLocationResult = result
+                                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                          requestPermissions(
+                                              arrayOf(
+                                                  Manifest.permission.ACCESS_FINE_LOCATION,
+                                                  Manifest.permission.ACCESS_COARSE_LOCATION
+                                              ),
+                                              reqLocationCode
+                                          )
+                                      } else {
+                                          pendingLocationResult = null
+                                          fetchLocation(result)
+                                      }
+                                  }
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+
+              private fun hasLocationPermission(): Boolean {
+                  return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+                          PackageManager.PERMISSION_GRANTED ||
+                      checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                          PackageManager.PERMISSION_GRANTED
+                  } else {
+                      true
+                  }
+              }
+
+              override fun onRequestPermissionsResult(
+                  requestCode: Int,
+                  permissions: Array<out String>,
+                  grantResults: IntArray
+              ) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == reqLocationCode) {
+                      val res = pendingLocationResult
+                      pendingLocationResult = null
+                      if (res != null) {
+                          if (grantResults.any { it == PackageManager.PERMISSION_GRANTED }) {
+                              fetchLocation(res)
+                          } else {
+                              res.success(mapOf("ok" to false, "error" to "permission_denied"))
+                          }
+                      }
+                  }
+              }
+
+              @Suppress("MissingPermission")
+              private fun fetchLocation(result: MethodChannel.Result) {
+                  val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  val gpsOn = try {
+                      lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+                  } catch (_: Exception) { false }
+                  val netOn = try {
+                      lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+                  } catch (_: Exception) { false }
+
+                  if (!gpsOn && !netOn) {
+                      result.success(mapOf("ok" to false, "error" to "gps_disabled"))
+                      return
+                  }
+
+                  var finished = false
+                  var bestLoc: Location? = null
+                  val handler = Handler(Looper.getMainLooper())
+                  var listener: LocationListener? = null
+                  var timeoutRunnable: Runnable? = null
+
+                  fun toPayload(loc: Location): Map<String, Any> {
+                      val mock = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          loc.isMock
+                      } else {
+                          @Suppress("DEPRECATION")
+                          loc.isFromMockProvider
+                      }
+                      return mapOf(
+                          "ok" to true,
+                          "lat" to loc.latitude,
+                          "lng" to loc.longitude,
+                          "accuracy" to loc.accuracy.toDouble(),
+                          "isMock" to mock,
+                          "timestampMs" to loc.time
+                      )
+                  }
+
+                  fun finish(payload: Map<String, Any>) {
+                      if (finished) return
+                      finished = true
+                      timeoutRunnable?.let { handler.removeCallbacks(it) }
+                      listener?.let {
+                          try { lm.removeUpdates(it) } catch (_: Exception) {}
+                      }
+                      result.success(payload)
+                  }
+
+                  listener = object : LocationListener {
+                      override fun onLocationChanged(location: Location) {
+                          if (bestLoc == null || location.accuracy < bestLoc!!.accuracy) {
+                              bestLoc = location
+                          }
+                          if (location.accuracy <= 60f) {
+                              finish(toPayload(location))
+                          }
+                      }
+
+                      @Suppress("OVERRIDE_DEPRECATION")
+                      override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                      override fun onProviderEnabled(provider: String) {}
+                      override fun onProviderDisabled(provider: String) {}
+                  }
+
+                  timeoutRunnable = Runnable {
+                      if (bestLoc != null) {
+                          finish(toPayload(bestLoc!!))
+                          return@Runnable
+                      }
+                      var fallback: Location? = null
+                      val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+                      val now = System.currentTimeMillis()
+                      for (p in providers) {
+                          val last = try { lm.getLastKnownLocation(p) } catch (_: Exception) { null }
+                          if (last != null && (now - last.time) <= 180_000L) {
+                              if (fallback == null || last.accuracy < fallback.accuracy) {
+                                  fallback = last
+                              }
+                          }
+                      }
+                      if (fallback != null) {
+                          finish(toPayload(fallback))
+                      } else {
+                          finish(mapOf("ok" to false, "error" to "timeout"))
+                      }
+                  }
+
+                  handler.postDelayed(timeoutRunnable!!, 12_000L)
+
+                  var registered = false
+                  if (gpsOn) {
+                      try {
+                          lm.requestLocationUpdates(
+                              LocationManager.GPS_PROVIDER,
+                              0L,
+                              0f,
+                              listener!!,
+                              Looper.getMainLooper()
+                          )
+                          registered = true
+                      } catch (_: Exception) {}
+                  }
+                  if (netOn) {
+                      try {
+                          lm.requestLocationUpdates(
+                              LocationManager.NETWORK_PROVIDER,
+                              0L,
+                              0f,
+                              listener!!,
+                              Looper.getMainLooper()
+                          )
+                          registered = true
+                      } catch (_: Exception) {}
+                  }
+
+                  if (!registered) {
+                      finish(mapOf("ok" to false, "error" to "unavailable"))
+                  }
+              }
+          }
+          """
+          lines = new_kt.splitlines()
+          header = lines[0]
+          body = textwrap.dedent("\n".join(lines[1:]))
+          kt_path.write_text(header + "\n" + body + "\n", encoding="utf-8")
+          print("Manifest and MainActivity.kt configured for package:", pkg_name)
+          EOF
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Rename APK
+        run: cp build/app/outputs/flutter-apk/app-release.apk abu-ali-attendance.apk
+
+      - name: Upload APK directly (no ZIP)
+        uses: actions/upload-artifact@v7
+        with:
+          path: abu-ali-attendance.apk
+          archive: false
+          retention-days: 30
