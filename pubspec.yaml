@@ -1,1 +1,16 @@
+name: abu_ali_attendance
+description: Dual-mode employee attendance app (Center Kiosk and Personal GPS) for Abu Ali Service Center.
+publish_to: 'none'
+version: 1.0.0+1
 
+environment:
+  sdk: '^3.14.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  shared_preferences: ^2.5.6
+
+flutter:
+  uses-material-design: true
